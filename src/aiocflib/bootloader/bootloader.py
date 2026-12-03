@@ -6,7 +6,7 @@ from aiocflib.errors import NotFoundError
 from aiocflib.utils.addressing import BootloaderAddressSpace
 
 from .target import BootloaderTarget, BootloaderTargetType
-from .types import BootloaderCommand, BootloaderProtocolVersion
+from .types import BootloaderCommand
 
 __all__ = ("Bootloader",)
 
@@ -217,8 +217,8 @@ class Bootloader(CRTPDevice):
         """
         result = [await self._get_target_info(BootloaderTargetType.STM32)]
 
-        if result[-1].protocol_version == BootloaderProtocolVersion.CF2:
-            # On the CF2 we also have an NRF32 target
+        if result[-1].protocol_version.is_cf2:
+            # On the CF2 we also have an nRF51 target
             result.append(await self._get_target_info(BootloaderTargetType.NRF51))
 
         return result

@@ -3,6 +3,7 @@ from __future__ import annotations
 from enum import IntEnum
 from math import ceil
 from struct import Struct
+from zlib import crc32
 
 from anyio import open_file
 
@@ -67,6 +68,9 @@ class BootloaderTarget:
         flash_pages: number of pages in the flash memory where we can write
         start_page: the first page where we can write the firmware
         cpu_id: the CPU ID of the target CPU
+        version: the version of the bootloader itself, e.g. ``1.0.0`` or
+            ``1.0.0+dev``, or ``None`` if the target does not report it. Only
+            the nRF51 bootloader reports it.
     """
 
     id: BootloaderTargetType
@@ -76,6 +80,7 @@ class BootloaderTarget:
     flash_pages: int
     start_page: int
     cpu_id: bytes
+    version: str | None
 
     _load_buffer_command_struct = Struct("<BBHH")
     _read_buffer_command_struct = Struct("<BBHH")
@@ -83,6 +88,10 @@ class BootloaderTarget:
     _write_command_struct = Struct("<BB")
     _write_command_params_struct = Struct("<HHH")
     _target_struct = Struct("<HHHH12s")
+    _version_struct = Struct("<HBB")
+    _page_crc_command_struct = Struct("<BBH")
+    _range_crc_command_struct = Struct("<BBII")
+    _crc_response_struct = Struct("<I")
 
     _LOAD_BUFFER_CHUNK_SIZE = 25
     _READ_FLASH_CHUNK_SIZE = 25
@@ -112,10 +121,19 @@ class BootloaderTarget:
             cpu_id,
         ) = cls._target_struct.unpack(data[: cls._target_struct.size])
 
-        if len(data) > cls._target_struct.size:
-            protocol_version = BootloaderProtocolVersion(data[cls._target_struct.size])
+        offset = cls._target_struct.size
+        if len(data) > offset:
+            protocol_version = BootloaderProtocolVersion.from_byte(data[offset])
         else:
             protocol_version = BootloaderProtocolVersion.UNKNOWN
+
+        offset += 1
+        if len(data) >= offset + cls._version_struct.size:
+            major, minor, patch = cls._version_struct.unpack_from(data, offset)
+            suffix = "+dev" if major & 0x8000 else ""
+            version = f"{major & 0x7FFF}.{minor}.{patch}{suffix}"
+        else:
+            version = None
 
         result.page_size = page_size
         result.buffer_pages = buffer_pages
@@ -123,6 +141,7 @@ class BootloaderTarget:
         result.start_page = start_page
         result.cpu_id = cpu_id
         result.protocol_version = protocol_version
+        result.version = version
 
         return result
 
@@ -137,6 +156,7 @@ class BootloaderTarget:
         self.flash_pages = 0
         self.start_page = 0
         self.cpu_id = b""
+        self.version = None
 
     def __str__(self):
         result = [
@@ -148,6 +168,13 @@ class BootloaderTarget:
             ),
         ]
         return "\n".join(result)
+
+    @property
+    def has_crc_commands(self) -> bool:
+        """Returns whether the target can compute CRC32 checksums of its flash
+        memory with ``get_page_crc32()`` and ``get_range_crc32()``.
+        """
+        return self.protocol_version.has_crc_commands
 
     @property
     def buffer_size(self) -> int:
@@ -240,6 +267,69 @@ class BootloaderTarget:
 
         return b"".join(result)
 
+    async def get_page_crc32(self, page: int) -> int:
+        """Returns the CRC32 of a single page of the flash memory of the target.
+
+        The checksum is the same as the one returned by ``zlib.crc32()``.
+        Requires bootloader protocol version 0x11 or later.
+
+        Parameters:
+            page: the index of the page, counted from the start of the flash
+                memory
+
+        Raises:
+            RuntimeError: if the bootloader does not handle the command
+            ValueError: if the page is outside of the flash memory
+        """
+        self._ensure_crc_commands()
+        response = await self._bootloader.run_bootloader_command(
+            command=self._page_crc_command_struct.pack(
+                self.id, BootloaderCommand.PAGE_CRC, page
+            )
+        )
+        return self._parse_crc_response(response, f"page {page}")
+
+    async def get_range_crc32(self, address: int, length: int) -> int:
+        """Returns the CRC32 of a byte range of the flash memory of the target.
+
+        The checksum is the same as the one returned by ``zlib.crc32()``.
+        Requires bootloader protocol version 0x11 or later.
+
+        Parameters:
+            address: the start of the range, counted from the start of the
+                flash memory
+            length: the number of bytes in the range
+
+        Raises:
+            RuntimeError: if the bootloader does not handle the command
+            ValueError: if the range is not fully inside the flash memory
+        """
+        self._ensure_crc_commands()
+        response = await self._bootloader.run_bootloader_command(
+            command=self._range_crc_command_struct.pack(
+                self.id, BootloaderCommand.RANGE_CRC, address, length
+            ),
+            # Checksumming the whole flash takes about 0.4 s
+            timeout=2,
+        )
+        return self._parse_crc_response(response, f"range {address:#x}+{length:#x}")
+
+    async def verify_firmware(self, firmware: bytes | str) -> bool:
+        """Returns whether the firmware area of the flash memory of the target
+        starts with the given firmware.
+
+        This method compares CRC32 checksums, so it does not read the flash
+        memory back. Requires bootloader protocol version 0x11 or later.
+
+        Parameters:
+            firmware: the firmware to compare with. When it is a string, it is
+                treated as the name of a file containing the firmware. When it
+                is a bytes object, it is treated as the firmware itself.
+        """
+        firmware = await self._load_firmware(firmware)
+        observed = await self.get_range_crc32(self.firmware_address, len(firmware))
+        return observed == crc32(firmware)
+
     async def read_firmware(
         self, length: int = -1, *, on_progress: ProgressHandler | None = None
     ) -> bytes:
@@ -308,13 +398,41 @@ class BootloaderTarget:
             on_progress: function to call periodically with the number of bytes
                 written during the operation
         """
+        firmware = await self._load_firmware(firmware)
+        await self.write_flash(self.firmware_address, firmware, on_progress=on_progress)
+
+    def _ensure_crc_commands(self) -> None:
+        if not self.has_crc_commands:
+            raise RuntimeError(
+                f"the bootloader of the {self.id.description} target does not "
+                f"handle CRC commands (protocol version: "
+                f"{self.protocol_version.name})"
+            )
+
+    @staticmethod
+    async def _load_firmware(firmware: bytes | str) -> bytes:
         if isinstance(firmware, str):
             async with await open_file(firmware, "rb") as fp:
                 firmware = await fp.read()
 
         assert isinstance(firmware, bytes)
+        return firmware
 
-        await self.write_flash(self.firmware_address, firmware, on_progress=on_progress)
+    @classmethod
+    def _parse_crc_response(cls, response: bytes, what: str) -> int:
+        """Parses the part of a ``PAGE_CRC`` or ``RANGE_CRC`` response after
+        the echoed request: the CRC32, then an error byte. Bootloaders built
+        before 2026-10-08 do not send the error byte in ``PAGE_CRC`` responses.
+        """
+        size = cls._crc_response_struct.size
+        if len(response) < size:
+            raise RuntimeError(f"invalid CRC response for {what}")
+
+        if len(response) > size and response[size] != 0:
+            raise ValueError(f"{what} is outside of the flash memory")
+
+        (result,) = cls._crc_response_struct.unpack_from(response)
+        return result
 
     async def _fill_buffer_with(
         self,
