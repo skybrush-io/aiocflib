@@ -768,10 +768,11 @@ class Crazyradio:
             was detected
         """
 
-        if self._has_fw_scan():  # Fast firmware-driven scan
-            self.current_channel = None
-            self.current_address = None
-            self.current_data_rate = None
+        if self._has_fw_scan():
+            # Fast firmware-driven scan. The scan leaves the radio on an
+            # unknown channel.
+            self._current_channel = None
+            self._current_configuration = None
 
             send_vendor_setup(
                 self._handle,

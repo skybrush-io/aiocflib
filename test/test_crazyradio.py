@@ -207,3 +207,45 @@ def test_packet_with_ack_enabled_again_reads_reply():
 
     assert ack is not None and ack.ack
     assert device.reads == 1
+
+
+def test_firmware_scan():
+    device = FakeUSBDevice()
+    radio = open_radio(device)
+    device.scan_result = b"\x50"
+    device.clear_log()
+
+    result = radio._scan([RadioConfiguration()], address=ADDRESS_1)
+
+    assert result == [
+        RadioConfiguration(
+            address=ADDRESS_1, channel=80, data_rate=CrazyradioDataRate.DR_2MPS
+        )
+    ]
+    assert device.log == [
+        ("ctrl", Request.SET_RADIO_ADDRESS, 0, 0, ADDRESS_1),
+        ("ctrl", Request.SCAN_CHANNELS, 0, 125, b"\xff\xff\xff"),
+        ("ctrl_in", Request.SCAN_CHANNELS, 0, 0),
+    ]
+
+
+def test_channel_is_set_again_after_firmware_scan():
+    device = FakeUSBDevice()
+    radio = open_radio(device)
+
+    device.replies.append(b"\x01")
+    radio._configure_send_and_receive_bytes(CONFIG_1, b"\xff")
+    radio._scan([RadioConfiguration()], address=ADDRESS_1)
+
+    # The firmware scan left the radio on an unknown channel. The driver must
+    # set the channel again before the next packet, even for the same
+    # configuration object.
+    device.clear_log()
+    device.replies.append(b"\x01")
+    radio._configure_send_and_receive_bytes(CONFIG_1, b"\xff")
+
+    assert device.log == [
+        ("ctrl", Request.SET_RADIO_CHANNEL, 80, 0, b""),
+        ("write", b"\xff"),
+        ("read",),
+    ]
