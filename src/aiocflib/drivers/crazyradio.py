@@ -327,6 +327,7 @@ class Crazyradio:
     context blocks upon entering until the device becomes available.
     """
 
+    _ack_enabled: bool
     _arc: int
     _current_address: CrazyradioAddress | None
     _current_channel: int | None
@@ -385,6 +386,7 @@ class Crazyradio:
         """
         self._device = device
 
+        self._ack_enabled = True
         self._arc = -1
         self._current_address = None
         self._current_channel = None
@@ -494,6 +496,7 @@ class Crazyradio:
 
         This function is executed in the worker thread.
         """
+        self._ack_enabled = True
         self._current_address = None
         self._current_channel = None
         self._current_configuration = None
@@ -533,9 +536,11 @@ class Crazyradio:
 
     def _set_ack_enable(self, enable: bool) -> None:
         """Sets whether acknowledgments are enabled on the radio."""
+        enable = bool(enable)
         send_vendor_setup(
-            self._handle, CrazyradioConfigurationRequest.ACK_ENABLE, int(bool(enable))
+            self._handle, CrazyradioConfigurationRequest.ACK_ENABLE, int(enable)
         )
+        self._ack_enabled = enable
 
     def _set_address(self, address: CrazyradioAddress) -> None:
         """Sets the address that the radio uses when sending packets.
@@ -814,9 +819,14 @@ class Crazyradio:
         try:
             if is_pyusb1:
                 handle.write(endpoint=1, data=data, timeout=1000)
+                if not self._ack_enabled:
+                    # The radio does not reply to packets sent without acks
+                    return None
                 response = handle.read(0x81, 64, timeout=1000)
             else:
                 handle.bulkWrite(1, data, 1000)
+                if not self._ack_enabled:
+                    return None
                 response = handle.bulkRead(0x81, 64, 1000)
             return Acknowledgment.from_array(response, arc=self._arc)
         except USBError:
