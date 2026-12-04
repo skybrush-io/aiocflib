@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from enum import IntEnum
 from functools import total_ordering, wraps
+from os import environ
 from sys import exc_info
 from types import TracebackType
 from typing import TypeAlias
@@ -60,7 +61,51 @@ class CrazyradioConfigurationRequest(IntEnum):
     ACK_ENABLE = 0x10
     SET_CONT_CARRIER = 0x20
     SCAN_CHANNELS = 0x21
+    SET_INLINE_MODE = 0x23
     LAUNCH_BOOTLOADER = 0xFF
+
+
+class CrazyradioInlineMode(IntEnum):
+    """Enum representing the inline modes of the Crazyradio 2.0 (firmware 5.1
+    or later).
+
+    In inline mode, the data rate, channel, address and the ack flag travel in
+    a header in front of each packet on the bulk OUT endpoint. The host does not
+    need control transfers to switch between devices.
+    """
+
+    OFF = 0
+    ON = 1
+    ON_WITH_RSSI = 2
+
+
+#: Requests that turn inline mode off in the Crazyradio 2.0 firmware
+_REQUESTS_DISABLING_INLINE_MODE = frozenset(
+    (
+        CrazyradioConfigurationRequest.SET_RADIO_CHANNEL,
+        CrazyradioConfigurationRequest.SET_RADIO_ADDRESS,
+        CrazyradioConfigurationRequest.SET_DATA_RATE,
+        CrazyradioConfigurationRequest.ACK_ENABLE,
+    )
+)
+
+#: Length of the header in front of each packet on the bulk OUT endpoint in
+#: inline mode
+INLINE_OUT_HEADER_LENGTH = 8
+
+#: Data rates that the dongle cannot send correctly in inline mode. Firmware 5.4
+#: passes the data rate of the inline header to its radio driver without
+#: converting it to the enum of the radio driver. Packets with 1M in the header
+#: go out at 2M. Packets with 2M in the header keep the data rate that the radio
+#: used before.
+_DATA_RATES_BROKEN_IN_INLINE_MODE = frozenset((CrazyradioDataRate.DR_1MPS,))
+
+#: Minimum firmware version (major, minor) that supports inline mode
+INLINE_MODE_MIN_VERSION = (5, 1)
+
+#: Name of the environment variable that can turn inline mode off. Inline mode
+#: is off if the variable is set to 0, false, no or off.
+INLINE_MODE_ENV_VAR = "AIOCFLIB_CRAZYRADIO_INLINE_MODE"
 
 
 class CrazyradioPower(IntEnum):
@@ -92,6 +137,25 @@ def _find_devices(serial: str | None = None) -> list[USBDevice]:
     return candidates
 
 
+def _inline_mode_allowed_by_environment() -> bool:
+    """Returns whether the environment allows the usage of inline mode."""
+    value = environ.get(INLINE_MODE_ENV_VAR, "").strip().lower()
+    return value not in ("0", "false", "no", "off")
+
+
+def _parse_bcd_version(bcd: int) -> tuple[int, int]:
+    """Parses a BCD-encoded USB device version number into a (major, minor)
+    integer tuple. ``0x0504`` becomes ``(5, 4)`` and ``0x0510`` becomes
+    ``(5, 10)``.
+    """
+    major, minor = bcd >> 8, bcd & 0xFF
+    try:
+        return int(f"{major:x}"), int(f"{minor:x}")
+    except ValueError:
+        # Not a valid BCD number; use the raw bytes instead
+        return major, minor
+
+
 def get_serials() -> tuple[str]:
     """Returns the serial numbers of all the connected Crazyradio dongles.
 
@@ -107,7 +171,7 @@ class Acknowledgment:
     @classmethod
     def from_array(cls, data: array, arc: int):
         """Constructs an acknowledgment from the raw bytes received from the
-        radio via the USB connection.
+        radio via the USB connection when the radio is not in inline mode.
 
         Parameters:
             data: the byte array that was received
@@ -124,6 +188,48 @@ class Acknowledgment:
             result.retry_count = arc
         return result
 
+    @classmethod
+    def from_inline_array(
+        cls, data: array, arc: int, *, with_rssi: bool = False
+    ) -> Acknowledgment | None:
+        """Constructs an acknowledgment from the raw bytes received from the
+        radio via the USB connection when the radio is in inline mode.
+
+        Parameters:
+            data: the byte array that was received
+            arc: the value of the ACK retry count in the connection; used when
+                the radio reports invalid settings, to match the reply that the
+                radio would give outside inline mode
+            with_rssi: whether the reply contains the RSSI of the
+                acknowledgment (inline mode 2)
+
+        Returns:
+            the parsed acknowledgment, or `None` if the reply is malformed
+        """
+        header_length = 3 if with_rssi else 2
+        if len(data) < header_length:
+            return None
+
+        length = min(data[0], len(data))
+        if length < header_length:
+            return None
+
+        status = data[1]
+        result = cls(
+            bytes(data[header_length:length]),
+            ack=bool(status & 0x01),
+            power_detector_status=bool(status & 0x02),
+            retry_count=status >> 4,
+            invalid_settings=bool(status & 0x04),
+        )
+        if result.invalid_settings:
+            # The packet was not sent. Outside inline mode, the radio sends a
+            # zero status byte in this case, which means a full set of retries.
+            result.retry_count = arc
+        elif with_rssi and result.ack:
+            result.rssi = -data[2]
+        return result
+
     def __init__(
         self,
         data: bytes = b"",
@@ -131,17 +237,36 @@ class Acknowledgment:
         ack: bool = False,
         power_detector_status: bool = False,
         retry_count: int = 0,
+        rssi: int | None = None,
+        invalid_settings: bool = False,
     ):
+        """Constructor.
+
+        Parameters:
+            data: the payload of the acknowledgment
+            ack: whether the packet was acknowledged
+            power_detector_status: whether the received power was above
+                -64 dBm
+            retry_count: number of retries before the packet was acknowledged
+            rssi: the received signal strength of the acknowledgment in dBm,
+                if known. Only Crazyradio 2.0 dongles in inline mode report it.
+            invalid_settings: whether the radio refused to send the packet
+                because the data rate or the channel is not supported. Only
+                Crazyradio 2.0 dongles in inline mode report it.
+        """
         self.ack = ack
         self.power_detector_status = power_detector_status
         self.retry_count = retry_count
         self.data = data
+        self.rssi = rssi
+        self.invalid_settings = invalid_settings
 
     def __repr__(self) -> str:
         return (
             "{0.__class__.__name__}({0.data!r}, ack={0.ack!r}, "
             "power_detector_status={0.power_detector_status!r}, "
-            "retry_count={0.retry_count!r})"
+            "retry_count={0.retry_count!r}, rssi={0.rssi!r}, "
+            "invalid_settings={0.invalid_settings!r})"
         ).format(self)
 
 
@@ -325,6 +450,13 @@ class Crazyradio:
 
     If there is another thread that is already using the same device, the
     context blocks upon entering until the device becomes available.
+
+    Crazyradio 2.0 dongles with firmware 5.1 or later are used in inline mode
+    by default. In inline mode, the data rate, the channel, the address and the
+    ack flag are sent in a header in front of each packet, and switching
+    between devices needs no USB control transfers. Inline mode can be turned
+    off with the ``inline_mode`` constructor argument or by setting the
+    ``AIOCFLIB_CRAZYRADIO_INLINE_MODE`` environment variable to ``0``.
     """
 
     _ack_enabled: bool
@@ -333,7 +465,12 @@ class Crazyradio:
     _current_channel: int | None
     _current_configuration: RadioConfiguration | None
     _current_data_rate: CrazyradioDataRate | None
+    _inline_mode: CrazyradioInlineMode
+    _inline_mode_active_in_firmware: bool
+    _firmware_data_rate_needs_reset: bool
+    _inline_mode_requested: bool | None
     _version: float | None
+    _version_tuple: tuple[int, int] | None
     _exit_stack: AsyncExitStack | None
 
     @classmethod
@@ -376,13 +513,17 @@ class Crazyradio:
 
     to_address = to_radio_address
 
-    def __init__(self, device: USBDevice):
+    def __init__(self, device: USBDevice, *, inline_mode: bool | None = None):
         """Constructor.
 
         Creates a low-level driver object that uses the specified USB device.
 
         Parameters:
             device: the USB device to use
+            inline_mode: whether to use inline mode if the dongle supports it.
+                `None` means to use inline mode unless the
+                ``AIOCFLIB_CRAZYRADIO_INLINE_MODE`` environment variable is
+                set to ``0``, ``false``, ``no`` or ``off``.
         """
         self._device = device
 
@@ -392,13 +533,28 @@ class Crazyradio:
         self._current_channel = None
         self._current_configuration = None
         self._current_data_rate = None
+        self._inline_mode = CrazyradioInlineMode.OFF
+        self._inline_mode_active_in_firmware = False
+        self._firmware_data_rate_needs_reset = False
+        self._inline_mode_requested = inline_mode
         self._version = None
+        self._version_tuple = None
 
         self._sender_thread_context = ThreadContext.create_worker(
             setup=self._configure_device, teardown=self._teardown_device
         )
 
         self._exit_stack = None
+
+    @property
+    def inline_mode(self) -> CrazyradioInlineMode:
+        """Returns the inline mode that the driver uses with the dongle.
+
+        This property returns a valid value only after you have connected to
+        the USB device. It is ``CrazyradioInlineMode.OFF`` if the dongle does
+        not support inline mode or if inline mode was turned off by the user.
+        """
+        return self._inline_mode
 
     @property
     def version(self) -> float | None:
@@ -451,8 +607,13 @@ class Crazyradio:
         device = self._device
 
         self._current_configuration = None
+        self._inline_mode = CrazyradioInlineMode.OFF
+        self._inline_mode_active_in_firmware = False
+        self._firmware_data_rate_needs_reset = False
         self._version = None
+        self._version_tuple = None
 
+        version_tuple: tuple[int, int] | None
         if is_pyusb1:
             try:
                 cfg = device.get_active_configuration()
@@ -462,16 +623,19 @@ class Crazyradio:
                 device.set_configuration(1)
             handle = device
             version = float(f"{device.bcdDevice >> 8:x}.{device.bcdDevice & 0x0FF:x}")
+            version_tuple = _parse_bcd_version(device.bcdDevice)
         else:
             handle = device.open()
             handle.setConfiguration(1)
             handle.claimInterface(0)
             version = float(device.deviceVersion)
+            version_tuple = None
 
         if version < 0.3:
             raise RuntimeError("This driver requires Crazyradio firmware V0.3+")
 
         self._handle, self._version = handle, version
+        self._version_tuple = version_tuple
 
         # Reset the dongle to power up settings
         self._set_data_rate(CrazyradioDataRate.DR_2MPS)
@@ -485,6 +649,79 @@ class Crazyradio:
             self._set_ard_bytes(32)
             self._set_ack_enable(True)
 
+        if self._should_try_inline_mode():
+            self._inline_mode = self._try_to_enable_inline_mode()
+
+    def _should_try_inline_mode(self) -> bool:
+        """Returns whether the driver should try to turn on inline mode on the
+        dongle after the dongle was reset.
+
+        This function is executed in the worker thread.
+        """
+        requested = self._inline_mode_requested
+        if requested is None:
+            requested = _inline_mode_allowed_by_environment()
+        return (
+            requested
+            and self._version_tuple is not None
+            and self._version_tuple >= INLINE_MODE_MIN_VERSION
+        )
+
+    def _try_to_enable_inline_mode(self) -> CrazyradioInlineMode:
+        """Tries to turn on inline mode on the dongle, preferring the mode that
+        also reports the RSSI of acknowledgments.
+
+        Firmware that does not support a mode stalls the request; this is
+        treated as a sign that the mode is not supported.
+
+        This function is executed in the worker thread.
+
+        Returns:
+            the inline mode that was turned on, or ``CrazyradioInlineMode.OFF``
+            if the dongle does not support inline mode
+        """
+        for mode in (CrazyradioInlineMode.ON_WITH_RSSI, CrazyradioInlineMode.ON):
+            try:
+                self._set_inline_mode_in_firmware(mode)
+            except USBError:
+                continue
+
+            # The settings in the inline header of the next packet will
+            # overwrite the settings of the dongle. From now on, the cached
+            # settings hold the values for the next inline header instead of
+            # the settings of the dongle.
+            self._current_configuration = None
+            return mode
+
+        return CrazyradioInlineMode.OFF
+
+    def _set_inline_mode_in_firmware(self, mode: CrazyradioInlineMode) -> None:
+        """Sends a control request to the dongle to set its inline mode.
+
+        This function is executed in the worker thread.
+        """
+        send_vendor_setup(
+            self._handle, CrazyradioConfigurationRequest.SET_INLINE_MODE, int(mode)
+        )
+        self._inline_mode_active_in_firmware = mode != CrazyradioInlineMode.OFF
+
+    def _send_control_request(
+        self,
+        request: CrazyradioConfigurationRequest,
+        value: int,
+        index: int = 0,
+        data: bytes | Sequence[int] = (),
+        timeout: int = 1000,
+    ) -> None:
+        """Sends a vendor-specific control request to the dongle and keeps
+        track of whether the request turned off inline mode in the firmware.
+
+        This function is executed in the worker thread.
+        """
+        if request in _REQUESTS_DISABLING_INLINE_MODE:
+            self._inline_mode_active_in_firmware = False
+        send_vendor_setup(self._handle, request, value, index, data, timeout=timeout)
+
     def _teardown_device(
         self,
         exc_type: type[BaseException] | None,
@@ -496,12 +733,23 @@ class Crazyradio:
 
         This function is executed in the worker thread.
         """
+        if self._inline_mode_active_in_firmware:
+            # Leave the dongle in its default mode for other programs
+            try:
+                self._set_inline_mode_in_firmware(CrazyradioInlineMode.OFF)
+            except USBError:
+                pass
+
         self._ack_enabled = True
         self._current_address = None
         self._current_channel = None
         self._current_configuration = None
         self._current_data_rate = None
+        self._inline_mode = CrazyradioInlineMode.OFF
+        self._inline_mode_active_in_firmware = False
+        self._firmware_data_rate_needs_reset = False
         self._version = None
+        self._version_tuple = None
 
         try:
             release_device(self._handle)
@@ -518,6 +766,9 @@ class Crazyradio:
         and there were no manual changes to the address, channel and data
         rates in the meanwhile with the appropriate methods, the configuration
         step will be skipped to save some USB bandwidth.
+
+        In inline mode, this function only records the settings for the header
+        of the next packet and makes no USB call.
         """
         if configuration is not self._current_configuration:
             assert configuration.channel is not None
@@ -535,15 +786,23 @@ class Crazyradio:
         return self._version is not None and self._version >= 0.5
 
     def _set_ack_enable(self, enable: bool) -> None:
-        """Sets whether acknowledgments are enabled on the radio."""
+        """Sets whether acknowledgments are enabled on the radio.
+
+        In inline mode, the setting is sent in the header of each packet
+        instead of a control request.
+        """
         enable = bool(enable)
-        send_vendor_setup(
-            self._handle, CrazyradioConfigurationRequest.ACK_ENABLE, int(enable)
-        )
+        if not self._inline_mode:
+            self._send_control_request(
+                CrazyradioConfigurationRequest.ACK_ENABLE, int(enable)
+            )
         self._ack_enabled = enable
 
     def _set_address(self, address: CrazyradioAddress) -> None:
         """Sets the address that the radio uses when sending packets.
+
+        In inline mode, the address is sent in the header of each packet
+        instead of a control request.
 
         Parameters:
             address: the radio address to set
@@ -552,13 +811,10 @@ class Crazyradio:
             raise ValueError("the radio address must be 5 bytes long")
 
         if address != self._current_address:
-            send_vendor_setup(
-                self._handle,
-                CrazyradioConfigurationRequest.SET_RADIO_ADDRESS,
-                0,
-                0,
-                address,
-            )
+            if not self._inline_mode:
+                self._send_control_request(
+                    CrazyradioConfigurationRequest.SET_RADIO_ADDRESS, 0, 0, address
+                )
             self._current_address = address
             self._current_configuration = None
 
@@ -568,9 +824,7 @@ class Crazyradio:
         Parameters:
             arc: the ACK retry count to use for subsequent packets
         """
-        send_vendor_setup(
-            self._handle, CrazyradioConfigurationRequest.SET_RADIO_ARC, arc
-        )
+        self._send_control_request(CrazyradioConfigurationRequest.SET_RADIO_ARC, arc)
         self._arc = arc
 
     def _set_ard_bytes(self, nbytes):
@@ -582,8 +836,8 @@ class Crazyradio:
             us: the ACK retry delay time to use for subsequent packets, in
                 terms of ACK payload bytes
         """
-        send_vendor_setup(
-            self._handle, CrazyradioConfigurationRequest.SET_RADIO_ARD, 0x80 | nbytes
+        self._send_control_request(
+            CrazyradioConfigurationRequest.SET_RADIO_ARD, 0x80 | nbytes
         )
 
     def _set_ard_time(self, us: int) -> None:
@@ -603,10 +857,13 @@ class Crazyradio:
 
         # Round down, to value representing a multiple of 250uS
         t = max(min(int((us / 250) - 1), 0xF), 0)
-        send_vendor_setup(self._handle, CrazyradioConfigurationRequest.SET_RADIO_ARD, t)
+        self._send_control_request(CrazyradioConfigurationRequest.SET_RADIO_ARD, t)
 
     def _set_channel(self, channel: int) -> None:
         """Sets the radio channel to be used in a synchronous manner.
+
+        In inline mode, the channel is sent in the header of each packet
+        instead of a control request.
 
         Parameters:
             channel: the channel on which subsequent packets will be sent
@@ -614,9 +871,10 @@ class Crazyradio:
         if channel < 0 or channel > 125:
             raise ValueError(f"Invalid channel: {channel}")
         if channel != self._current_channel:
-            send_vendor_setup(
-                self._handle, CrazyradioConfigurationRequest.SET_RADIO_CHANNEL, channel
-            )
+            if not self._inline_mode:
+                self._send_control_request(
+                    CrazyradioConfigurationRequest.SET_RADIO_CHANNEL, channel
+                )
             self._current_channel = channel
             self._current_configuration = None
 
@@ -628,22 +886,24 @@ class Crazyradio:
         that can affect other 2.4GHz devices. It should only be used in a lab
         for testing purposes.
         """
-        send_vendor_setup(
-            self._handle,
-            CrazyradioConfigurationRequest.SET_CONT_CARRIER,
-            int(bool(active)),
+        self._send_control_request(
+            CrazyradioConfigurationRequest.SET_CONT_CARRIER, int(bool(active))
         )
 
     def _set_data_rate(self, data_rate: CrazyradioDataRate) -> None:
         """Sets the radio data rate to be used in a synchronous manner.
 
+        In inline mode, the data rate is sent in the header of each packet
+        instead of a control request.
+
         Parameters:
             data_rate: the data rate to use for subsequent packets
         """
         if data_rate != self._current_data_rate:
-            send_vendor_setup(
-                self._handle, CrazyradioConfigurationRequest.SET_DATA_RATE, data_rate
-            )
+            if not self._inline_mode:
+                self._send_control_request(
+                    CrazyradioConfigurationRequest.SET_DATA_RATE, data_rate
+                )
             self._current_data_rate = data_rate
             self._current_configuration = None
 
@@ -653,8 +913,8 @@ class Crazyradio:
         Parameters:
             power: the transmission power to use for subsequent packets
         """
-        send_vendor_setup(
-            self._handle, CrazyradioConfigurationRequest.SET_RADIO_POWER, power
+        self._send_control_request(
+            CrazyradioConfigurationRequest.SET_RADIO_POWER, power
         )
 
     def _scan(
@@ -755,6 +1015,12 @@ class Crazyradio:
         scan will fall back to a slower USB-driven scan where we explicitly
         switch channels one by one.
 
+        In inline mode, the scan is USB-driven if the dongle can send packets
+        with the current data rate in inline mode. Each packet carries its own
+        channel, and the scan needs no control requests. For the other data
+        rates, the firmware-driven scan is used after the data rate, address
+        and ack setting were sent to the dongle with control requests.
+
         The data rate of the radio is left untouched during the scan.
 
         Parameters:
@@ -768,14 +1034,25 @@ class Crazyradio:
             was detected
         """
 
-        if self._has_fw_scan():
-            # Fast firmware-driven scan. The scan leaves the radio on an
-            # unknown channel.
-            self._current_channel = None
-            self._current_configuration = None
+        if self._inline_mode:
+            use_fw_scan = (
+                self._has_fw_scan()
+                and self._current_data_rate in _DATA_RATES_BROKEN_IN_INLINE_MODE
+            )
+        else:
+            use_fw_scan = self._has_fw_scan()
 
-            send_vendor_setup(
-                self._handle,
+        if use_fw_scan:
+            if self._inline_mode:
+                # The firmware-driven scan uses the settings of the dongle,
+                # not the settings for the next inline header
+                self._write_settings_to_firmware(self._ack_enabled)
+            else:
+                # The scan leaves the radio on an unknown channel
+                self._current_channel = None
+                self._current_configuration = None
+
+            self._send_control_request(
                 CrazyradioConfigurationRequest.SCAN_CHANNELS,
                 first,
                 last,
@@ -802,17 +1079,68 @@ class Crazyradio:
                     result.append(i)
             return result
 
-    def _send_and_receive_bytes(self, data: bytes) -> Acknowledgment | None:
+    def _send_and_receive_bytes(
+        self, data: bytes, *, ack: bool | None = None
+    ) -> Acknowledgment | None:
         """Sends some data via the radio connection in a synchronous manner.
 
         This function is executed in the worker thread.
 
+        Parameters:
+            data: the data to send
+            ack: whether to request an acknowledgment for this packet. `None`
+                means to use the setting of the radio. Without an
+                acknowledgment, the radio sends the packet only once. In
+                inline mode, this setting costs nothing. Outside inline mode,
+                it needs two extra control transfers if it differs from the
+                setting of the radio. Outside inline mode, the host does not
+                wait for packets without acknowledgments. Bursts of such
+                packets can overrun the command queue of a Crazyradio 2.0,
+                and the dongle may lose packets for up to about a second.
+
         Returns:
             the acknowledgment received from the radio, or `None` if no
-            acknowledgment was received in time
+            acknowledgment was received in time. Outside inline mode, the
+            radio sends no reply for packets without acknowledgments, and the
+            return value is always `None` for such packets.
 
         Raises:
             IOError: when the Crazyflie was disconnected
+        """
+        if ack is None:
+            ack = self._ack_enabled
+        else:
+            ack = bool(ack)
+
+        if self._inline_mode:
+            return self._send_and_receive_bytes_inline(data, ack)
+
+        if ack == self._ack_enabled:
+            return self._send_and_receive_bytes_legacy(data, ack)
+
+        previous = self._ack_enabled
+        self._set_ack_enable(ack)
+        try:
+            return self._send_and_receive_bytes_legacy(data, ack)
+        finally:
+            self._set_ack_enable(previous)
+
+    def _send_and_receive_bytes_legacy(
+        self, data: bytes, ack: bool
+    ) -> Acknowledgment | None:
+        """Sends some data via the radio connection in a synchronous manner,
+        with the current settings of the radio, outside inline mode.
+
+        This function is executed in the worker thread.
+
+        Parameters:
+            data: the data to send
+            ack: whether acknowledgments are enabled on the radio
+
+        Returns:
+            the acknowledgment received from the radio, or `None` if no
+            acknowledgment was received in time or if acknowledgments are
+            disabled
         """
         handle = self._handle
         assert handle is not None
@@ -820,26 +1148,143 @@ class Crazyradio:
         try:
             if is_pyusb1:
                 handle.write(endpoint=1, data=data, timeout=1000)
-                if not self._ack_enabled:
+                if not ack:
                     # The radio does not reply to packets sent without acks
                     return None
                 response = handle.read(0x81, 64, timeout=1000)
             else:
                 handle.bulkWrite(1, data, 1000)
-                if not self._ack_enabled:
+                if not ack:
                     return None
                 response = handle.bulkRead(0x81, 64, 1000)
             return Acknowledgment.from_array(response, arc=self._arc)
         except USBError:
             return None
 
+    def _send_and_receive_bytes_inline(
+        self, data: bytes, ack: bool
+    ) -> Acknowledgment | None:
+        """Sends some data via the radio connection in a synchronous manner,
+        assuming that the dongle supports inline mode.
+
+        The data rate, channel and address of the packet are taken from the
+        current settings of the driver. The radio sends exactly one reply for
+        each packet, even without acknowledgments.
+
+        This function is executed in the worker thread.
+
+        Parameters:
+            data: the data to send
+            ack: whether to request an acknowledgment for this packet
+
+        Returns:
+            the acknowledgment received from the radio, or `None` if no
+            acknowledgment was received in time
+        """
+        handle = self._handle
+        assert handle is not None
+
+        address = self._current_address
+        channel = self._current_channel
+        data_rate = self._current_data_rate
+        if address is None or channel is None or data_rate is None:
+            raise RuntimeError("Radio must be configured before sending packets")
+
+        if data_rate in _DATA_RATES_BROKEN_IN_INLINE_MODE:
+            return self._send_and_receive_bytes_without_inline_header(data, ack)
+
+        header = bytes(
+            (
+                INLINE_OUT_HEADER_LENGTH + len(data),
+                (int(data_rate) & 0x03) | (0x10 if ack else 0),
+                channel,
+            )
+        )
+        packet = header + bytes(address) + bytes(data)
+
+        try:
+            if not self._inline_mode_active_in_firmware:
+                if self._firmware_data_rate_needs_reset:
+                    # Inline packets with 2M in the header keep the data rate
+                    # of the radio. Set it to 2M before inline mode.
+                    self._send_control_request(
+                        CrazyradioConfigurationRequest.SET_DATA_RATE,
+                        CrazyradioDataRate.DR_2MPS,
+                    )
+                    self._firmware_data_rate_needs_reset = False
+                self._set_inline_mode_in_firmware(self._inline_mode)
+
+            if is_pyusb1:
+                handle.write(endpoint=1, data=packet, timeout=1000)
+                response = handle.read(0x81, 64, timeout=1000)
+            else:
+                handle.bulkWrite(1, packet, 1000)
+                response = handle.bulkRead(0x81, 64, 1000)
+        except USBError:
+            return None
+
+        return Acknowledgment.from_inline_array(
+            response,
+            arc=self._arc,
+            with_rssi=self._inline_mode is CrazyradioInlineMode.ON_WITH_RSSI,
+        )
+
+    def _send_and_receive_bytes_without_inline_header(
+        self, data: bytes, ack: bool
+    ) -> Acknowledgment | None:
+        """Sends a packet in inline mode with control requests instead of an
+        inline header.
+
+        This is a workaround for data rates that the dongle cannot send in
+        inline mode. The control requests turn off inline mode in the firmware.
+        The next inline packet turns it on again.
+
+        This function is executed in the worker thread.
+        """
+        self._write_settings_to_firmware(ack)
+        return self._send_and_receive_bytes_legacy(data, ack)
+
+    def _write_settings_to_firmware(self, ack: bool) -> None:
+        """Sends the data rate, channel and address for the next packet, and
+        the given ack setting, to the dongle with control requests in inline
+        mode.
+
+        The control requests turn off inline mode in the firmware. The next
+        inline packet turns it on again.
+
+        This function is executed in the worker thread.
+        """
+        data_rate = self._current_data_rate
+        channel = self._current_channel
+        address = self._current_address
+        if address is None or channel is None or data_rate is None:
+            raise RuntimeError("Radio must be configured before sending packets")
+
+        self._firmware_data_rate_needs_reset = True
+        self._send_control_request(
+            CrazyradioConfigurationRequest.SET_DATA_RATE, data_rate
+        )
+        self._send_control_request(
+            CrazyradioConfigurationRequest.SET_RADIO_CHANNEL, channel
+        )
+        self._send_control_request(
+            CrazyradioConfigurationRequest.SET_RADIO_ADDRESS, 0, 0, address
+        )
+        self._send_control_request(CrazyradioConfigurationRequest.ACK_ENABLE, int(ack))
+
     def _configure_send_and_receive_bytes(
-        self, configuration: RadioConfiguration, data: bytes
+        self, configuration: RadioConfiguration, data: bytes, *, ack: bool | None = None
     ) -> Acknowledgment | None:
         """Shortcut for a common use-case that arises frequently: configure the
         radio link, then send a single packet and wait for the acknowledgment.
 
         This function is executed in the worker thread.
+
+        Parameters:
+            configuration: the configuration to establish
+            data: the data to send
+            ack: whether to request an acknowledgment for this packet. See
+                `_send_and_receive_bytes()` for details.
 
         Returns:
             the acknowledgment received from the radio, or `None` if no
@@ -849,7 +1294,7 @@ class Crazyradio:
             IOError: when the Crazyflie was disconnected
         """
         self._configure(configuration)
-        return self._send_and_receive_bytes(data)
+        return self._send_and_receive_bytes(data, ack=ack)
 
 
 class _CfRadioCommunicator:
@@ -862,10 +1307,8 @@ class _CfRadioCommunicator:
     This is an internal class; you do not need to construct it yourself.
     """
 
-    configure_send_and_receive_bytes: Callable[
-        [RadioConfiguration, bytes], Awaitable[Acknowledgment | None]
-    ]
-    send_and_receive_bytes: Callable[[bytes], Awaitable[Acknowledgment | None]]
+    configure_send_and_receive_bytes: Callable[..., Awaitable[Acknowledgment | None]]
+    send_and_receive_bytes: Callable[..., Awaitable[Acknowledgment | None]]
 
     def __init__(self, sender, radio: Crazyradio):
         """Constructor.
@@ -909,6 +1352,11 @@ class _CfRadioCommunicator:
 
         for name in methods:
             setattr(self, name, create_proxy_for(name))
+
+    @property
+    def inline_mode(self) -> CrazyradioInlineMode:
+        """Returns the inline mode that the driver uses with the dongle."""
+        return self._radio.inline_mode
 
     @asynccontextmanager
     async def configure(self, configuration: RadioConfiguration):
